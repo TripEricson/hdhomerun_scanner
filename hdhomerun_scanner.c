@@ -151,6 +151,9 @@ volatile sig_atomic_t keep_running = 1;
 #define NET_LOW_SPEED_TIME    180L   /* < 1 byte/s for this long = stalled (LWP default) */
 #define FTP_CONNECT_TIMEOUT    30L
 #define FTP_RESPONSE_TIMEOUT   60L
+/* ATSC 3.0 all-PLP tune: how long to wait for every PLP to report lock */
+#define ATSC3_PLP_LOCK_WAIT_MS 6000
+#define ATSC3_PLP_LOCK_POLL_MS  250
 #define MIN_CAPTURE_DURATION    5
 #define MAX_CAPTURE_DURATION  120
 
@@ -233,6 +236,10 @@ bool attempt_atsc3_all_plps(struct hdhomerun_device_t *hd, struct channel_result
         if (debug) printf("No suitable PLPs found for ATSC 3.0 channel %u\n", result->rf_channel);
         return false;
     }
+    if (candidate_count == 1) {
+        if (debug) printf("ATSC 3.0 channel %u carries a single PLP; no all-PLP tune needed\n", result->rf_channel);
+        return false;
+    }
 
     /* Build initial tune string: "0+1+3+..." */
     char plp_str[128] = {0};
@@ -260,15 +267,17 @@ bool attempt_atsc3_all_plps(struct hdhomerun_device_t *hd, struct channel_result
         return false;
     }
 
-    /* Wait briefly for PLPs to settle and report lock state.
-     * We don't need the full atsc3_psip_wait_time here — we just need
-     * the lock=1/lock=0 status, which is reported quickly. */
-    sleep(2);
-
-    /* ---- Step 3: check which PLPs actually locked ---- */
+    /* ---- Step 3: check which PLPs actually locked ----
+     * Poll plpinfo until every candidate PLP reports lock=1, or until
+     * ATSC3_PLP_LOCK_WAIT_MS passes. A higher-order PLP can lock a moment
+     * after PLP 0; a single read after a fixed 2 s sleep counted it as
+     * unlocked. A PLP that never locks (e.g. an LDM enhanced layer below
+     * its SNR threshold) costs the full wait and stays reported as lock=0. */
     int locked_plps[32];
     int locked_count = 0;
-    {
+    for (int waited_ms = 0; ; waited_ms += ATSC3_PLP_LOCK_POLL_MS) {
+        usleep(ATSC3_PLP_LOCK_POLL_MS * 1000);
+        locked_count = 0;
         char *fresh_plpinfo;
         if (hdhomerun_device_get_tuner_plpinfo(hd, &fresh_plpinfo) > 0) {
             char *copy = strdup(fresh_plpinfo);
@@ -287,6 +296,13 @@ bool attempt_atsc3_all_plps(struct hdhomerun_device_t *hd, struct channel_result
                 }
                 free(copy);
             }
+        }
+        if (locked_count >= candidate_count ||
+            waited_ms + ATSC3_PLP_LOCK_POLL_MS >= ATSC3_PLP_LOCK_WAIT_MS) {
+            if (debug) printf("PLP lock check: %d of %d locked after %d ms\n",
+                              locked_count, candidate_count,
+                              waited_ms + ATSC3_PLP_LOCK_POLL_MS);
+            break;
         }
     }
 
@@ -618,8 +634,12 @@ json_object *parse_plp_string_to_json(const char *plp_line) {
         data_part++; // Move past the colon
         while (*data_part == ' ') data_part++; // Skip spaces
 
-        // Tokenize by space to get "key=value" pairs
-        char *token = strtok(data_part, " ");
+        // Tokenize by space to get "key=value" pairs. strtok_r, not strtok:
+        // callers invoke this from inside their own strtok() loop over the
+        // plpinfo lines, and a nested strtok() would reset that loop's state
+        // (it then resumed inside this freed copy and dropped PLPs 1+).
+        char *saveptr = NULL;
+        char *token = strtok_r(data_part, " ", &saveptr);
         while (token) {
             char *key = token;
             char *value = strchr(token, '=');
@@ -634,7 +654,7 @@ json_object *parse_plp_string_to_json(const char *plp_line) {
                     json_object_object_add(plp_obj, key, json_object_new_string(value));
                 }
             }
-            token = strtok(NULL, " ");
+            token = strtok_r(NULL, " ", &saveptr);
         }
     }
 
@@ -2355,33 +2375,17 @@ int main(int argc, char *argv[]) {
                 // This function gets the latest status internally.
                 collect_channel_info(hd, result, &config, config.debug);
                 
-                // For ATSC 3.0, if we have no virtual channels or see "(no data)",
-                // it might mean we only locked one PLP. Try tuning to all PLPs
-                // to gather complete information.
+                // For ATSC 3.0, always retune to every PLP the signal carries
+                // (e.g. atsc3:19:0+1). The first lock only follows the PLP(s)
+                // the tuner picks (usually PLP 0, where the SLT lives), so
+                // plp_info would otherwise never report the other PLPs' lock
+                // state, and services carried outside PLP 0 show "(no data)".
+                // Single-PLP signals return early inside the function.
                 if (result->is_atsc3) {
-                    bool has_no_data = false;
-                    int virtual_count = 0;
-                    if (result->virtual_channels) {
-                        json_object_object_foreach(result->virtual_channels, key, val) {
-                            (void)key; (void)val;
-                            virtual_count++;
-                            json_object *name_obj;
-                            if (json_object_object_get_ex(val, "name", &name_obj)) {
-                                const char *name = json_object_get_string(name_obj);
-                                if (name && strstr(name, "(no data)")) {
-                                    has_no_data = true;
-                                    break;
-                                }
-                            }
-                        }
+                    if (config.debug) {
+                        printf("ATSC 3.0 channel %u: attempting all-PLP tune.\n", channel);
                     }
-                    
-                    if (virtual_count == 0 || has_no_data) {
-                        if (config.debug) {
-                             printf("ATSC 3.0 channel %u has missing data, attempting all-PLP tune.\n", channel);
-                        }
-                        attempt_atsc3_all_plps(hd, result, &config, config.debug);
-                    }
+                    attempt_atsc3_all_plps(hd, result, &config, config.debug);
                 }
             } else {
                 // No lock, but still get the current status to log signal strength etc.
